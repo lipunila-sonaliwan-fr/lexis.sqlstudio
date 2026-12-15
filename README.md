@@ -10,8 +10,8 @@
 
 # SQL Studio
 
-Analyser, concevoir, documenter et maintenir des systèmes SQL complexes — SQL Server,
-Firebird et DuckDB — sur **une seule carte**, du niveau de l'entreprise jusqu'à
+Analyser, concevoir, documenter et maintenir des systèmes SQL complexes - SQL Server,
+Firebird et DuckDB - sur **une seule carte**, du niveau de l'entreprise jusqu'à
 l'instruction SQL. Application Lexis+ multiplateforme (Linux, macOS, Windows), fondée sur
 les analyses d'AtlasSQL et de VulcainSQL.
 
