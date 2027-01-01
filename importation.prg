@@ -6,6 +6,7 @@
 &&   projet VulcainSQL (vulcain.duckdb)  Firebird déjà analysé : idem (dialecte PSQL)
 &&   base DuckDB (.duckdb)               tables, vues, macros, séquences, contraintes
 &&   dossier de scripts .sql             T-SQL (GO), PSQL (SET TERM) ou DuckDB
+&&   Serveur connecté (onglet Serveur)   serveur[.exe] en Nim ou SQL Server : IM_SERVEUR, sans extension
 &&   SQL Server en direct                extension DuckDB « mssql » (lecture seule)
 &&   Firebird en direct                  paquet natif « firebird » (lecture seule)
 && Chaque importation passe par IM_INTEGRER : rangement en modules / sous-modules, nœuds,
@@ -931,6 +932,73 @@ fonction IM_MSSQL(cnx)
   requete("detach database if exists ms")
   IM_INTEGRER({genre = "SQL Server", chemin = cnx.serveur + "/" + cnx.base, dialecte = "tsql", module = module_}, objs, cols, liens_)
 retourner #objs
+
+&&
+&& Base du serveur connecté (onglet Serveur) : lecture directe, sans extension
+&&
+
+fonction IM_SERVEUR(base_)
+  locale objs = {}
+  locale cols = {}
+  locale liens_ = {}
+  locale tg = {U = "TABLE", V = "VUE", P = "PROCEDURE", FN = "FONCTION", TF = "FONCTION", TR = "DECLENCHEUR", SO = "SEQUENCE"}
+  tg["IF"] = "FONCTION"
+  pour chaque r dans SV_L("select s.name, o.name, rtrim(o.type), m.definition, " + ;
+      "cast((select sum(p.rows) from sys.partitions p where p.object_id = o.object_id and p.index_id in (0, 1)) as bigint) " + ;
+      "from sys.objects o join sys.schemas s on s.schema_id = o.schema_id left join sys.sql_modules m on m.object_id = o.object_id " + ;
+      "where o.is_ms_shipped = 0 and o.type in ('U','V','P','FN','IF','TF','TR','SO')", base_)
+    inserer(objs, {genre = tg[r[3]], nom = r[2], sch = r[1], module = base_, dialecte = "tsql", definition = sisinon(r[4] = NUL0, nul, r[4]), ;
+                   nb_lignes = sisinon(r[5] = NUL0, nul, entier(valeur(r[5]))), cle = minuscule(base_ + "." + r[1] + "." + r[2])})
+  suivant
+  pour chaque r dans SV_L("select s.name, t.name, c.name, c.column_id, ty.name, c.max_length, c.precision, c.scale, c.is_nullable, " + ;
+      "case when exists (select 1 from sys.index_columns ic join sys.indexes i on i.object_id = ic.object_id and i.index_id = ic.index_id " + ;
+      "where i.is_primary_key = 1 and ic.object_id = c.object_id and ic.column_id = c.column_id) then 1 else 0 end, " + ;
+      "(select top 1 rt.name from sys.foreign_key_columns fc join sys.tables rt on rt.object_id = fc.referenced_object_id where fc.parent_object_id = c.object_id and fc.parent_column_id = c.column_id) " + ;
+      "from sys.columns c join sys.objects t on t.object_id = c.object_id join sys.schemas s on s.schema_id = t.schema_id " + ;
+      "join sys.types ty on ty.user_type_id = c.user_type_id where t.is_ms_shipped = 0 and t.type in ('U','V')", base_)
+    inserer(cols, {cle_objet = minuscule(base_ + "." + r[1] + "." + r[2]), nom = r[3], ordre = entier(valeur(r[4])), type = EX_TYPE(r[5], r[6], r[7], r[8]), ;
+                   pk = r[10] = "1", nullable = r[9] = "1", fk_vers = sisinon(r[11] = NUL0, nul, r[11])})
+  suivant
+  pour chaque r dans SV_L("select ps.name, pt.name, rs.name, rt.name from sys.foreign_keys fk " + ;
+      "join sys.tables pt on pt.object_id = fk.parent_object_id join sys.schemas ps on ps.schema_id = pt.schema_id " + ;
+      "join sys.tables rt on rt.object_id = fk.referenced_object_id join sys.schemas rs on rs.schema_id = rt.schema_id", base_)
+    inserer(liens_, {de = minuscule(base_ + "." + r[1] + "." + r[2]), vers = minuscule(base_ + "." + r[3] + "." + r[4]), nature = "FK"})
+  suivant
+  && travaux de l'Agent : facultatif
+  essayer
+    locale jobs = {}
+    pour chaque r dans SV_L("select j.name, s.step_id, s.step_name, s.command from msdb.dbo.sysjobs j join msdb.dbo.sysjobsteps s on s.job_id = j.job_id " + ;
+        "where s.subsystem = 'TSQL' and s.database_name = " + LT(base_) + " order by j.name, s.step_id", nul)
+      si jobs[r[1]] = nul
+        jobs[r[1]] = {genre = "JOB", nom = r[1], sch = "", module = base_, sousmodule = "Jobs planifiés", dialecte = "tsql", ;
+                      definition = "-- job " + r[1], cle = minuscule(base_ + ".job." + r[1])}
+        inserer(objs, jobs[r[1]])
+      finsi
+      jobs[r[1]].definition = jobs[r[1]].definition + car(10) + "-- étape " + r[2] + " : " + r[3] + car(10) + r[4]
+    suivant
+  capturer ej
+  finessayer
+  si #objs = 0
+    erreur "la base « " + base_ + " » ne contient aucun objet"
+  finsi
+  IM_RETIRER_SOURCE("Serveur SQL", SV.cnx.hote + "," + SV.cnx.port + "/" + base_)
+  locale sid = IM_INTEGRER({genre = "Serveur SQL", chemin = SV.cnx.hote + "," + SV.cnx.port + "/" + base_, dialecte = "tsql", module = base_}, objs, cols, liens_)
+  && les documentations écrites avant cette importation reviennent sur leurs objets
+  requete("update noeuds set doc = a.doc from ancienne_doc a where noeuds.cle = a.cle and noeuds.source = ?", sid)
+retourner #objs
+
+procedure IM_RETIRER_SOURCE(genre_, chemin_)
+  && une nouvelle importation de la même base remplace la précédente ; les documentations sont mises de côté
+  requete("create or replace temp table ancienne_doc (cle varchar, doc varchar)")
+  pour chaque s dans requete("select id from sources where genre = ? and chemin = ?", genre_, chemin_)
+    requete("insert into ancienne_doc select cle, doc from noeuds where source = ? and doc is not null and doc <> ''", s.id)
+    requete("delete from liens where de in (select id from noeuds where source = ?) or vers in (select id from noeuds where source = ?)", s.id, s.id)
+    requete("delete from colonnes where noeud in (select id from noeuds where source = ?)", s.id)
+    requete("delete from constats where noeud in (select id from noeuds where source = ?)", s.id)
+    requete("delete from noeuds where source = ?", s.id)
+    requete("delete from sources where id = ?", s.id)
+  suivant
+retourner
 
 &&
 && Firebird en direct (paquet natif « firebird »)

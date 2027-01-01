@@ -136,6 +136,7 @@ fonction ED_CREER(titre, M, id, parent_doc)
   OUTIL(barre, "SQL → Graphe", @ED_SQL_VERS_GRAPHE, "Relire le texte de la vue SQL et reconstruire les blocs")
   OUTIL(barre, "Graphe → SQL", @ED_GRAPHE_VERS_SQL, "Régénérer le SQL à partir des blocs")
   OUTIL(barre, "✓ Enregistrer", @ED_ENREGISTRER_EV, "Enregistrer le code dans le projet (Ctrl+S) : dépendances et analyses mises à jour")
+  OUTIL(barre, "⛁ Publier", @ED_PUBLIER_EV, "Ouvrir le code dans l'onglet Serveur, en CREATE OR ALTER, prêt à être exécuté (F5)")
   OUTIL(barre, "Exporter .sql…", @ED_EXPORTER, "Enregistrer le SQL généré dans un fichier")
   OUTIL(barre, "⌖ Carte", @ED_SUR_CARTE, "Montrer l'objet sur la carte")
   OUTIL(barre, "✕", @ED_FERMER_EV, "Fermer cet éditeur (Ctrl+W)")
@@ -591,6 +592,13 @@ procedure ED_ENREGISTRER(doc)
     RE_FOCUS(doc.reseau, doc.id)
   finsi
   STATUT("Enregistré : dépendances, analyses et carte mises à jour.")
+retourner
+
+procedure ED_PUBLIER_EV(ev)
+  locale doc = ED_COURANT()
+  si doc <> nul
+    EX_PUBLIER(ED_RACINE(doc))
+  finsi
 retourner
 
 procedure ED_EXPORTER(ev)

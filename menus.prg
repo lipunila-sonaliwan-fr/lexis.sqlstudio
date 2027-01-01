@@ -7,9 +7,12 @@ retourner { ;
                "Exporter la documentation…", "-", "Vider le projet…", "-", "Quitter"}}, ;
   {"Affichage", {"Vue globale (Origine)", "Niveau 0 · Entreprise", "Niveau 1 · Modules", "Niveau 2 · Sous-modules", ;
                  "Niveau 3 · Objets SQL", "Niveau 4 · Flux", "Niveau 5 · Instructions SQL", "-", "Carte", "Réseau de dépendances", ;
-                 "Analyses", "Processus métier", "-", "Liens sur la carte", "Mini-carte", "Animations", "-", "Thème sombre / clair", ;
+                 "Analyses", "Processus métier", "Atelier SQL (serveur)", "-", "Liens sur la carte", "Mini-carte", "Animations", "-", "Thème sombre / clair", ;
                  "Fiche (panneau de droite)"}}, ;
   {"Analyse", {"Relancer les analyses (F5)", "Rapport d'analyse", "Schéma fonctionnel", "-", "Réseau de l'objet sélectionné"}}, ;
+  {"Serveur", {"Connexion…", "Nouveau script", "Ouvrir un script…", "Enregistrer le script", "-", "Exécuter (F5)", "Annuler (Maj+F5)", "Mesurer (F7)", "-", ;
+               "Déboguer (Alt+F5)", "Condition du point d'arrêt… (Maj+F9)", "-", "Définition (F12)", "Outils… (F2)", "Actions sur l'objet choisi…", "-", ;
+               "Importer la base dans la carte", "Exporter le résultat…", "Se déconnecter"}}, ;
   {"IA", {"Expliquer l'objet sélectionné", "Documenter l'objet sélectionné", "Dépendances cachées de l'objet", "-", ;
           "Générer une procédure à partir d'une description…", "-", "Arrêter la rédaction", "Moteur de l'assistant…"}}, ;
   {"Aide", {"Prise en main", "Raccourcis clavier", "À propos"}}}
@@ -63,6 +66,8 @@ procedure MENU(ev)
     finsi
   cas choix = "Analyses" ou choix = "Rapport d'analyse"
     CMD_VOIR_ANALYSES(nul)
+  cas choix = "Atelier SQL (serveur)"
+    CMD_SERVEUR(nul)
   cas choix = "Processus métier" ou choix = "Schéma fonctionnel"
     CMD_SCHEMA(nul)
   cas choix = "Liens sur la carte"
@@ -99,6 +104,52 @@ procedure MENU(ev)
     IA_ARRETER()
   cas choix = "Moteur de l'assistant…"
     IA_REGLAGES(nul)
+  cas choix = "Connexion…"
+    SV_MONTRER()
+    SV_DIALOGUE(nul)
+  cas choix = "Nouveau script"
+    SV_NOUVEAU_EV(nul)
+  cas choix = "Ouvrir un script…"
+    SV_OUVRIR_EV(nul)
+  cas choix = "Enregistrer le script"
+    SV_ENREGISTRER(faux)
+  cas choix = "Exécuter (F5)"
+    SV_MONTRER()
+    SV_F5()
+  cas choix = "Annuler (Maj+F5)"
+    SV_ARRETER_EV(nul)
+  cas choix = "Mesurer (F7)"
+    SV_MESURER_EV(nul)
+  cas choix = "Déboguer (Alt+F5)"
+    SV_MONTRER()
+    DG_DEMARRER_EV(nul)
+  cas choix = "Condition du point d'arrêt… (Maj+F9)"
+    DG_CONDITION_EV(nul)
+  cas choix = "Définition (F12)"
+    EX_DEFINITION(SV.ed:motcourant())
+  cas choix = "Outils… (F2)"
+    SV_MONTRER()
+    EX_OUTILS_EV(nul)
+  cas choix = "Actions sur l'objet choisi…"
+    SV_MONTRER()
+    EX_ACTIONS_EV(nul)
+  cas choix = "Importer la base dans la carte"
+    si SV_PRET()
+      essayer
+        EX_VERS_CARTE(sisinon(SV_DOC() = nul, SV.cnx.base, SV_DOC().base))
+      capturer e
+        ui.alerte(SV_MSG(e), "stop", "Importer")
+      finessayer
+    finsi
+  cas choix = "Exporter le résultat…"
+    SV_EXPORTER_EV(nul)
+  cas choix = "Se déconnecter"
+    SV_FERMER_SESSIONS()
+    SV.cnx = nul
+    SV.lcnx.valeur = "non connecté"
+    SV.bcnx.texte = "⛁ Connecter…"
+    EX.arbre:vider()
+    SV_RAFRAICHIR()
   cas choix = "Prise en main"
     W.fiche.valeur = ACCUEIL()
     W.droite.valeur = 1
@@ -106,7 +157,7 @@ procedure MENU(ev)
     W.fiche.valeur = MD(AIDE_RACCOURCIS())
     W.droite.valeur = 1
   cas choix = "À propos"
-    ui.alerte("SQL Studio 1.0" + car(10) + car(10) +
+    ui.alerte("SQL Studio 1.1" + car(10) + car(10) +
               "Analyser, concevoir, documenter et maintenir des systèmes SQL complexes." + car(10) +
               "- Écrit en Lexis+" + car(10) +
               "- Entrepôt DuckDB local → https://duckdb.org" + car(10) + car(10) +
@@ -133,13 +184,36 @@ retourner "# Raccourcis" + car(10) + car(10) + ;
   "| Ctrl+S | enregistrer l'éditeur courant |" + car(10) + ;
   "| Ctrl+W | fermer l'éditeur courant |" + car(10) + ;
   "| Suppr | supprimer le bloc sélectionné (éditeur) |" + car(10) + ;
-  "| F5 | relancer les analyses |"
+  "| F5 | relancer les analyses |" + car(10) + car(10) + ;
+  "## Onglet ⛁ Serveur" + car(10) + car(10) + ;
+  "| Touche | Action |" + car(10) + "| --- | --- |" + car(10) + ;
+  "| F5, Ctrl+E | exécuter la sélection ou le script ; continuer pendant une pause |" + car(10) + ;
+  "| Maj+F5 | annuler l'exécution, arrêter le débogage |" + car(10) + ;
+  "| F7 | mesurer : arbre des volumes et conseils |" + car(10) + ;
+  "| Alt+F5 | déboguer pas à pas |" + car(10) + ;
+  "| F9 · Maj+F9 | point d'arrêt · sa condition |" + car(10) + ;
+  "| F10 · F11 · Maj+F11 | pas · entrer · sortir (ou Alt+N, Alt+I, Alt+O) |" + car(10) + ;
+  "| Alt+P · Alt+E · Alt+W | interrompre · évaluer · espion |" + car(10) + ;
+  "| F12 | définition de l'objet sous le curseur |" + car(10) + ;
+  "| F2 | outils : surveiller, entretenir, modèles |" + car(10) + ;
+  "| Clic droit, Espace | actions sur l'objet choisi dans l'explorateur |" + car(10) + ;
+  "| Ctrl+Espace | saisie assistée |" + car(10) + ;
+  "| Ctrl+N, O, S, W | nouveau, ouvrir, enregistrer, fermer un script |" + car(10) + ;
+  "| Ctrl+F, Ctrl+H, F3, Ctrl+G | chercher, remplacer, suivant, aller à la ligne |" + car(10) + ;
+  "| Ctrl+K | commenter |" + car(10) + ;
+  "| Alt+1 … Alt+5 | volets Résultats, Messages, Arbre, Conseils, Débogage |"
 
 procedure RACCOURCI(ev)
   locale m = MODS(ev)
   locale t = ev.touche
   si t = nul
     retourner
+  finsi
+  si VUE_ACTIVE() = 5
+    && l'onglet Serveur a ses propres raccourcis
+    si SV_TOUCHE(t, m)
+      retourner
+    finsi
   finsi
   si m.cmd
     faire cas
@@ -213,7 +287,7 @@ retourner
 &&
 
 procedure CMD_IMPORTER(ev)
-  locale d = ui.fenetre{titre = "Importer un patrimoine SQL", largeur = 620, hauteur = 380, parent = fen, modale = vrai, sombre = REG.sombre}
+  locale d = ui.fenetre{titre = "Importer un patrimoine SQL", largeur = 660, hauteur = 410, parent = fen, modale = vrai, sombre = REG.sombre}
   d.marge = 14
   d.espacement = 8
   IMP = {fen = d}
@@ -223,8 +297,9 @@ procedure CMD_IMPORTER(ev)
                                  "Base DuckDB (.duckdb)", ;
                                  "Scripts SQL (.sql : un fichier, ou tout son dossier)", ;
                                  "SQL Server en direct (extension DuckDB « mssql »)", ;
-                                 "Firebird en direct (pilote natif)"))
-  IMP.radio.valeur = "1"
+                                 "Firebird en direct (pilote natif)", ;
+                                 "Base du serveur connecté (onglet Serveur : serveur.exe ou SQL Server, sans extension)"))
+  IMP.radio.valeur = sisinon(SV.ctl = nul, "1", "7")
   d:ajouter(ui.etiquette("Dialecte des scripts"))
   IMP.dial = d:ajouter(ui.combo())
   IMP.dial:ajouter("T-SQL (SQL Server)")
@@ -306,6 +381,19 @@ procedure IMPORT_CONTINUER(ev)
       finsi
       STATUT("Connexion à Firebird…")
       n = IM_FIREBIRD({base = b, utilisateur = u, motdepasse = mdp})
+    cas choix = 7
+      si SV.ctl = nul
+        SV_MONTRER()
+        SV_DIALOGUE(nul)
+        STATUT("Connectez-vous, puis recommencez l'importation (ou clic droit sur la base › Importer dans la carte).")
+        retourner
+      finsi
+      locale bs = ui.demander("Base à importer depuis " + SV.cnx.hote + "," + SV.cnx.port, sisinon(SV_DOC() = nul, SV.cnx.base, SV_DOC().base))
+      si bs = nul ou bs = ""
+        retourner
+      finsi
+      STATUT("Importation de " + bs + "…")
+      n = IM_SERVEUR(bs)
     fincas
   capturer e
     ui.alerte("Importation impossible :" + car(10) + car(10) + chaine(e), "erreur", "Importer")

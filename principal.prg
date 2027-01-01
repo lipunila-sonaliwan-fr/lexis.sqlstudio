@@ -1,7 +1,8 @@
 && CC BY-NC-SA 4.0 - jean-marc "jihem" quere 2026
 && SQL Studio : analyser, concevoir, documenter et maintenir des systèmes SQL complexes.
 &&
-&&   wdlexisrt principal.prg [dossier_du_projet] [--demo]
+&&   wdlexisrt principal.prg [dossier_du_projet] [--demo] [-S serveur,port] [-U compte] [-d base] [fichiers.sql…]
+&&   wdlexisrt principal.prg -S serveur,port -U compte -d base -Q "requête" | -i fichier.sql     (mode texte)
 &&
 && Pas d'arbre de projet ni d'éditeur de texte au centre : tout est un nœud graphique sur une
 && carte fractale (zoom continu de l'entreprise jusqu'à l'instruction SQL), avec un réseau de
@@ -22,6 +23,10 @@
 &&   ia.prg             assistant : moteur intégré + modèle local GGUF ou serveur OpenAI
 &&   documentation.prg  documentation Markdown, export, schéma fonctionnel
 &&   demo.prg           patrimoine de démonstration (fictif)
+&&   serveur.prg        onglet Serveur : connexion, scripts, exécution, résultats, arbre des volumes, conseils
+&&   explorateur.prg    onglet Serveur : explorateur, actions, outils, lien avec la carte
+&&   debogueur.prg      onglet Serveur : débogueur T-SQL pas à pas
+&&   fils/session.lx    code du fil d'une session SQL (protocole TDS)
 
 ui = paquet("interface")
 REG = LIRE_REGLAGES()
@@ -30,17 +35,59 @@ W = {pages = {}}
 SF = nul
 ED_INIT()
 RE_INIT()
+SV_INIT()
+DG_INIT()
 
-&& arguments : [dossier] [--demo]
+&& arguments : [dossier] [--demo] [-S serveur,port] [-U compte] [-d base] [-N] [-Q requête | -i fichier] [fichiers.sql]
+&& mot de passe : variable SQLNIM_MDP (ou -P, visible dans la liste des processus), sinon demandé
 depart = nul
 option_demo = faux
-pour chaque k, a dans systeme.args
-  si a = "--demo"
-    option_demo = vrai
-  sinonsi k > 0 et depart = nul et non commencepar(a, "--") et non finitpar(minuscule(a), ".prg")
-    depart = a
+ARG = {srv = nul, cpt = nul, mdp = systeme.env("SQLNIM_MDP"), base = nul, tls = faux, q = nul, i = nul, fichiers = {}}
+saute = faux
+pour k = 1 a #systeme.args
+  locale a = systeme.args[k]
+  locale suite = systeme.args[k + 1]
+  si saute
+    saute = faux
+    boucler
   finsi
+  saute = vrai
+  faire cas
+  cas a = "-S"
+    ARG.srv = suite
+  cas a = "-U"
+    ARG.cpt = suite
+  cas a = "-P"
+    ARG.mdp = suite
+  cas a = "-d"
+    ARG.base = suite
+  cas a = "-Q"
+    ARG.q = suite
+  cas a = "-i"
+    ARG.i = suite
+  autrement
+    saute = faux
+    si a = "--demo"
+      option_demo = vrai
+    sinonsi a = "-N"
+      ARG.tls = vrai
+    sinonsi finitpar(minuscule(a), ".sql")
+      inserer(ARG.fichiers, a)
+    sinonsi depart = nul et non commencepar(a, "-") et non finitpar(minuscule(a), ".prg")
+      depart = a
+    finsi
+  fincas
 suivant
+si ARG.q <> nul ou ARG.i <> nul
+  && mode texte : pas de fenêtre, code de retour 1 en cas d'erreur
+  locale adr = SV_ADRESSE(ARG.srv)
+  locale txt = sisinon(ARG.q <> nul, ARG.q, "")
+  si ARG.i <> nul
+    txt = remplacertexte(fichier.lire(ARG.i), car(65279), "")
+  finsi
+  systeme.quitter(SV_TEXTE_LOT({hote = adr.hote, port = adr.port, utilisateur = sisinon(ARG.cpt = nul, "sa", ARG.cpt), motdepasse = sisinon(ARG.mdp = nul, "", ARG.mdp), ;
+                                base = sisinon(ARG.base = nul, "master", ARG.base), tls = ARG.tls}, txt))
+finsi
 si depart = nul ou depart = ""
   depart = REG.projet
 finsi
@@ -136,6 +183,8 @@ W.analyses.ancrage = "centre"
 W.analyses.surselection = @LIEN
 W.p_schema = AJOUTER_PAGE("☰ Processus")
 SF_CREER(W.p_schema)
+W.p_serveur = AJOUTER_PAGE("⛁ Serveur")
+SV_CREER(W.p_serveur)
 
 && panneau de droite : fiche du nœud sélectionné, résultats de recherche
 W.droite = W.sep:ajouter(ui.onglets())
@@ -165,6 +214,18 @@ si STU.racine = nul
 sinon
   STATUT("Molette : zoom · glisser : déplacer · double-clic : entrer / ouvrir · clic droit : actions · Ctrl+K : chercher")
 finsi
+si ARG.srv <> nul et ARG.mdp <> nul
+  SV_MONTRER()
+  essayer
+    locale adr2 = SV_ADRESSE(ARG.srv)
+    SV_CONNECTER({hote = adr2.hote, port = adr2.port, utilisateur = sisinon(ARG.cpt = nul, "sa", ARG.cpt), motdepasse = ARG.mdp, base = sisinon(ARG.base = nul, "master", ARG.base), tls = ARG.tls})
+  capturer e
+    SV_DIRE("Connexion impossible : " + SV_MSG(e))
+  finessayer
+finsi
+pour chaque f dans ARG.fichiers
+  SV_OUVRIR(fichier.absolu(f))
+suivant
 ui.executer()
 
 &&
@@ -279,6 +340,7 @@ retourner
 
 procedure VUE_CHANGEE(ev)
   locale i = VUE_ACTIVE()
+  PANNEAU_SELON_VUE(i)
   faire cas
   cas i = 1
     STU.sale = vrai
@@ -291,6 +353,8 @@ procedure VUE_CHANGEE(ev)
     W.analyses.valeur = MD(AN_RAPPORT())
   cas i = 4
     SF_RENDRE()
+  cas i = 5
+    SV.ed:focus()
   autrement
     locale doc = ED_COURANT()
     si doc <> nul
@@ -301,6 +365,18 @@ procedure VUE_CHANGEE(ev)
       finsi
     finsi
   fincas
+retourner
+
+procedure PANNEAU_SELON_VUE(i)
+  && l'onglet Serveur prend toute la largeur : la fiche se replie, puis revient avec les autres onglets
+  si i = 5 et W.fiche_avant = nul
+    W.fiche_avant = nombre(W.sep.valeur)
+    W.sep.valeur = 0.995
+  sinonsi i <> 5 et W.fiche_avant <> nul
+    W.sep.valeur = W.fiche_avant
+    W.fiche_avant = nul
+    STU.sale = vrai
+  finsi
 retourner
 
 procedure NIVEAU_UI(n)
@@ -575,6 +651,14 @@ procedure CMD_SCHEMA(ev)
   VUE_CHANGEE(nul)
 retourner
 
+procedure CMD_SERVEUR(ev)
+  SV_MONTRER()
+  VUE_CHANGEE(nul)
+  si SV.ctl = nul
+    SV_DIALOGUE(nul)
+  finsi
+retourner
+
 procedure CMD_EXPORTER_DOC(ev)
   locale p = ui.enregistrerfichier{titre = "Dossier de la documentation (choisissez index.md)", nom = "index.md", filtre = "Markdown|*.md"}
   si p = nul
@@ -622,5 +706,18 @@ procedure FERMETURE(ev)
       retourner
     finsi
   finsi
+  locale ns = 0
+  pour chaque x dans SV.docs
+    si non x.lect et SV.ed:modifie(x.uid) et rogner(SV.ed:texte(x.uid)) <> ""
+      ns += 1
+    finsi
+  suivant
+  si ns > 0
+    si non ui.confirmer(ns + " script(s) SQL ne sont pas enregistrés. Quitter quand même ?")
+      ev:arreter()
+      retourner
+    finsi
+  finsi
+  SV_FERMER_SESSIONS()
   ECRIRE_REGLAGES()
 retourner

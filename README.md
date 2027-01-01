@@ -17,6 +17,8 @@ les analyses d'AtlasSQL et de VulcainSQL.
 
 ```
 wdlexisrt principal.prg [dossier_du_projet] [--demo]
+wdlexisrt principal.prg -S 127.0.0.1,1433 -U sa -d MaBase [script.sql …]     # ouvre l'onglet Serveur
+wdlexisrt principal.prg -S 127.0.0.1,1433 -U sa -d MaBase -Q "select 1"      # mode texte (ou -i fichier.sql)
 ```
 
 `--demo` charge un patrimoine fictif dans un projet vide.
@@ -136,6 +138,36 @@ description, note, SQL associé (modifiable lui aussi) ; "Appliquer" réécrit l
   suivi jusqu'aux données lues et écrites.
 - Export de toute la documentation en Markdown (index, modules, objets, analyses, processus).
 
+## L'atelier SQL (onglet ⛁ Serveur)
+
+![](serveur.png)
+
+L'onglet se connecte à **`serveur[.exe]`**, le serveur SQL en Nim, ou à SQL Server, et reprend toutes les
+possibilités de l'application `console[.exe]`. La connexion est écrite en Lexis+ (protocole TDS,
+`fils/session.lx`) : ni pilote, ni extension à installer.
+
+| Domaine | Ce que l'on peut faire |
+| --- | --- |
+| Scripts | un onglet et **une session** par script : transaction, tables `#t`, base courante ; `GO` et `GO n` ; coloration, saisie assistée (tables, colonnes des alias, variables), recherche |
+| Exécuter (F5) | la sélection ou tout le script, sans figer l'interface ; annuler (Maj+F5) ; erreurs soulignées dans le texte |
+| Résultats | plusieurs jeux, cellule entière, copie, export `.csv`, `.tsv`, `.json` |
+| Mesurer (F7) | arbre des volumes de chaque lot, et conseils avec leur script |
+| Déboguer (Alt+F5) | pas à pas, entrer, sortir, points d'arrêt conditionnels, variables modifiables, espions, pile d'appels, flux, évaluation dans la session arrêtée |
+| Explorateur | bases, tables, vues, procédures, fonctions, séquences, synonymes, schémas XML, index Lucene, déclencheurs, comptes, audits, serveurs liés, travaux de l'Agent |
+| Actions (clic droit, Espace) | lire, compter, modèles, `ALTER`, `CREATE TABLE`, importer, sauvegarder, restaurer, index, débloquer un compte… |
+| Outils (F2) | surveiller, entretenir, modèles de scripts |
+| Définition (F12) | le code d'un module en `ALTER`, le script d'une table |
+
+Une action ne modifie jamais les données d'elle-même : elle ouvre un script à relire avant F5. Seules les
+lectures partent tout de suite, avec les ordres donnés à un travail de l'Agent.
+
+Mot de passe : demandé à la connexion, ou lu dans la variable `SQLNIM_MDP` ; il n'est jamais enregistré.
+Le débogueur, les conseils et les index Lucene demandent le serveur en Nim.
+
+**Le lien avec la carte.** Clic droit sur une base › *Importer dans la carte* (ou ⇣ Importer › *Base du
+serveur connecté*) : une nouvelle importation remplace la précédente et garde les documentations écrites. Dans l'éditeur
+hybride, **⛁ Publier** ouvre le code des blocs en `CREATE OR ALTER`, prêt à être exécuté.
+
 ## Importer un patrimoine
 
 | Source | Ce qui est repris |
@@ -144,6 +176,7 @@ description, note, SQL associé (modifiable lui aussi) ; "Appliquer" réécrit l
 | Projet VulcainSQL (`vulcain.duckdb`) | idem pour Firebird (PSQL) |
 | Base DuckDB | tables, vues, macros, séquences, clés primaires et étrangères |
 | Scripts `.sql` | un fichier ou un dossier : T-SQL (GO), PSQL (SET TERM), SQL DuckDB |
+| Base du serveur connecté | onglet Serveur : serveur SQL en Nim ou SQL Server, sans extension |
 | SQL Server en direct | extension DuckDB "mssql" (lecture seule) |
 | Firebird en direct | pilote natif du runtime (lecture seule) |
 
@@ -177,6 +210,10 @@ Molette : zoom · glisser : déplacer · double-clic : entrer / ouvrir · clic d
 Entrée : ouvrir · Échap : remonter · Origine : vue globale · Ctrl+1…6 : niveaux 0 à 5 ·
 Ctrl+K : chercher · Ctrl+S : enregistrer · Ctrl+W : fermer l'éditeur · F5 : analyses.
 
+Dans l'onglet Serveur : F5 exécuter · Maj+F5 annuler · F7 mesurer · Alt+F5 déboguer · F9 point d'arrêt ·
+F10, F11, Maj+F11 pas, entrer, sortir · F12 définition · F2 outils · Alt+1…5 volets (liste complète :
+Aide › Raccourcis clavier).
+
 ## Limites connues
 
 - La conversion entre dialectes est **assistée** : structure de contrôle, variables,
@@ -188,6 +225,12 @@ Ctrl+K : chercher · Ctrl+S : enregistrer · Ctrl+W : fermer l'éditeur · F5 : 
   construit à l'exécution reste invisible.
 - Les connexions directes (SQL Server, Firebird) suivent les mêmes chemins qu'AtlasSQL et
   VulcainSQL ; l'import d'un projet AtlasSQL / VulcainSQL est la voie recommandée pour les gros patrimoines.
+
+- Onglet Serveur : la connexion se fait **en clair**, ou chiffrée en TDS 8 si le poste reconnaît le certificat
+  du serveur (un certificat auto-signé doit être ajouté à ceux du système). Le chiffrement TDS 7, celui des
+  serveurs qui l'exigent sans accepter TDS 8, n'est pas pris en charge.
+- Onglet Serveur : 100 000 lignes gardées par résultat (export), 5 000 affichées ; `varchar` des pages de
+  codes asiatiques non décodé (les `nvarchar` le sont).
 
 ## Modules
 
@@ -207,6 +250,10 @@ Ctrl+K : chercher · Ctrl+S : enregistrer · Ctrl+W : fermer l'éditeur · F5 : 
 | `ia.prg` | assistant : moteur intégré, modèle GGUF ou serveur OpenAI, génération de procédures |
 | `documentation.prg` | fiches Markdown, export, onglet Processus (schéma fonctionnel) |
 | `demo.prg` | patrimoine de démonstration fictif |
+| `serveur.prg` | onglet Serveur : connexion, scripts, exécution, résultats, arbre des volumes, conseils, mode texte |
+| `explorateur.prg` | explorateur, actions, outils, définition, lien avec la carte |
+| `debogueur.prg` | débogueur T-SQL pas à pas |
+| `fils/session.lx` | code du fil d'une session SQL (protocole TDS) ; lu comme un fichier de données |
 
 ## Projet (`studio.duckdb`)
 

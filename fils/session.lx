@@ -1,0 +1,1147 @@
+&& CC BY-NC-SA 4.0 - jean-marc "jihem" quere 2026
+&& SQL Studio : une session SQL (protocole TDS 7.4 / 8.0 de SQL Server), écrite en Lexis+.
+&&
+&& Ce fichier est le code d'un FIL (fil.demarrer) : une connexion par fil, l'interface n'attend jamais.
+&& Il porte l'extension .lx pour que le runtime ne le charge pas avec les autres .prg du projet.
+&&
+&& Ordres reçus :  {t = "connecter", hote, port, utilisateur, motdepasse, base, tls, certificat, appli}
+&&                 {t = "sql", sql, max}   {t = "annuler"}   {t = "fermer"}
+&& Messages émis : {k = "bonjour", spid, base, tls}  {k = "colonnes", c = {{nom, type, num}, …}}  {k = "lignes", l}
+&&                 {k = "fait", n}  {k = "erreur" | "info", num, niv, etat, ligne, proc, msg}  {k = "base", base}
+&&                 {k = "fin", ms}  {k = "perdu", msg}
+&& Les cellules sont des textes ; NULL est le caractère de code 0.
+
+PAGES = PAGES_DE_CODES()
+MOIS = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+C = {sock = nul, o = {}, b = "", i = 1, n = 0, dernier = vrai, paquet = 4096, annule = faux, u16 = {}, u16n = 0}
+BOUCLE()
+
+procedure BOUCLE()
+  tantque vrai
+    locale m = fil.recevoir()
+    si m = nul ou m.t = "fermer"
+      sortir
+    finsi
+    essayer
+      si m.t = "connecter"
+        CONNECTER(m)
+      sinonsi m.t = "sql"
+        EXECUTER(m)
+      finsi
+    capturer e
+      fil.envoyer({k = "perdu", msg = NET(e)})
+      sortir
+    finessayer
+  fintantque
+  essayer
+    si C.sock <> nul
+      C.sock:fermer()
+    finsi
+  capturer e
+  finessayer
+retourner
+
+fonction NET(e)
+retourner remplacertexte(chaine(e), "délai dépassé", "pas de réponse du serveur (délai dépassé)")
+
+&&
+&& Connexion
+&&
+
+procedure CONNECTER(m)
+  locale dit = ""
+  si m.tls = vrai
+    && TDS 8 : TLS d'abord, TDS ensuite. Le certificat du serveur est vérifié (fichier PEM donné, sinon ceux du système)
+    si m.certificat <> nul et m.certificat <> ""
+      systeme.fixerenv("SSL_CERT_FILE", m.certificat)
+    finsi
+    OUVRIR(m, vrai)
+    dit = "TLS"
+  sinon
+    OUVRIR(m, faux)
+  finsi
+  && identification
+  locale fx = ""
+  locale vr = ""
+  locale champs = {reseau.nomhote(), m.utilisateur, m.motdepasse, sisinon(m.appli = nul, "SQL Studio", m.appli), m.hote, nul, "Lexis", nul, sisinon(m.base = nul, "", m.base), 6, nul, nul, nul, 4}
+  pour j = 1 a 14
+    locale x = champs[j]
+    si type(x) = "nombre"
+      fx += repliquer(car(0), x)
+    sinon
+      locale u = sisinon(x = nul, "", U16(x))
+      si j = 3
+        u = BROUILLER(u)
+      finsi
+      fx += binaire.coder("<HH", 94 + binaire.longueur(vr), binaire.longueur(u) / 2)
+      vr += u
+    finsi
+  suivant
+  locale p = binaire.coder("<IIIIII", 94 + binaire.longueur(vr), 0x74000004, 4096, 7, 1, 0) + binaire.dehex("e0030000") + binaire.coder("<II", 0, 0x040C)
+  ENVOYER(16, p + fx + vr)
+  C.refus = nul
+  C.muet = vrai
+  LIRE_REPONSE(0)
+  C.muet = faux
+  si C.refus <> nul
+    erreur C.refus
+  finsi
+  locale r = INTERNE("select @@spid, db_name()")
+  fil.envoyer({k = "bonjour", spid = entier(nombre(r[1][1])), base = r[1][2], tls = dit})
+retourner
+
+procedure OUVRIR(m, chiffre)
+  C.sock = reseau.connecter(m.hote, m.port, {tls = chiffre, delai = 8})
+  C.sock:delai(8)
+  && PRELOGIN : version, chiffrement (2 : non)
+  ENVOYER(18, binaire.dehex("00000b00060100110001ff0f0007d00000") + binaire.dehex(sisinon(chiffre, "00", "02")))
+  locale rep = ""
+  tantque PROCHAIN()
+    rep = C.b
+  fintantque
+  rep = C.b
+  locale o = binaire.octets(rep)
+  locale i = 1
+  tantque i + 4 <= #o et o[i] <> 255
+    si o[i] = 1
+      locale v = o[o[i + 1] * 256 + o[i + 2] + 1]
+      si non chiffre et (v = 1 ou v = 3)
+        erreur "ce serveur exige une connexion chiffrée : choisissez « chiffrée (TDS 8) », ou autorisez la connexion en clair dans sa configuration"
+      finsi
+    finsi
+    i += 5
+  fintantque
+retourner
+
+fonction BROUILLER(u)
+  && mot de passe : quartets échangés, puis ou exclusif avec A5
+  locale r = {}
+  pour chaque x dans binaire.octets(u)
+    inserer(r, binaire.oux((x % 16) * 16 + entier(x / 16), 165))
+  suivant
+retourner binaire.depuisoctets(r)
+
+&&
+&& Paquets
+&&
+
+procedure ENVOYER(genre, corps)
+  locale n = binaire.longueur(corps)
+  locale i = 0
+  locale id = 1
+  locale t = C.paquet - 8
+  locale s = {}
+  tantque vrai
+    locale k = min(t, n - i)
+    locale fin = i + k >= n
+    inserer(s, binaire.coder(">BBHHBB", genre, sisinon(fin, 1, 0), k + 8, 0, id % 256, 0) + binaire.extraire(corps, i + 1, k))
+    i += k
+    id += 1
+    si fin
+      sortir
+    finsi
+  fintantque
+  C.sock:envoyer(joindre(s, ""))
+  C.o = {}
+  C.b = ""
+  C.i = 1
+  C.n = 0
+  C.dernier = faux
+retourner
+
+fonction PROCHAIN()
+  && lit le paquet suivant du message ; faux s'il n'y en a plus. Pendant l'attente, l'ordre d'annuler est guetté.
+  si C.dernier
+    retourner faux
+  finsi
+  locale h = nul
+  tantque h = nul
+    essayer
+      h = C.sock:recevoir(8)
+      si h = nul
+        erreur "connexion fermée par le serveur"
+      finsi
+    capturer e
+      si C.enrequete = vrai et contient(chaine(e), "délai")
+        GUETTER()
+      sinon
+        erreur e
+      finsi
+    finessayer
+  fintantque
+  locale t = binaire.octets(h)
+  locale n = t[3] * 256 + t[4] - 8
+  C.dernier = (t[2] % 2) = 1
+  si n < 0
+    erreur "paquet TDS invalide"
+  finsi
+  locale b = ""
+  si n > 0
+    C.sock:delai(30)
+    b = C.sock:recevoir(n)
+    si b = nul ou binaire.longueur(b) < n
+      erreur "connexion fermée par le serveur"
+    finsi
+    si C.enrequete = vrai
+      C.sock:delai(0.2)
+    finsi
+  finsi
+  C.b = b
+  C.o = binaire.octets(b)
+  C.i = 1
+  C.n = n
+  C.recus = sisinon(C.recus = nul, 0, C.recus) + 1
+  si C.enrequete = vrai et C.recus % 16 = 0
+    GUETTER()
+  finsi
+retourner vrai
+
+procedure GUETTER()
+  locale m = fil.recevoir(0)
+  si m <> nul
+    si m.t = "annuler" et non C.annule
+      C.annule = vrai
+      C.sock:envoyer(binaire.dehex("0601000800000100"))
+    sinonsi m.t = "fermer"
+      erreur "session fermée"
+    finsi
+  finsi
+retourner
+
+&& un octet, n octets petit-boutistes, n octets bruts
+fonction O1()
+  si C.i > C.n
+    SUITE()
+  finsi
+  locale v = C.o[C.i]
+  C.i += 1
+retourner v
+
+procedure SUITE()
+  tantque C.i > C.n
+    si non PROCHAIN()
+      erreur "réponse interrompue"
+    finsi
+  fintantque
+retourner
+
+fonction N2()
+  si C.i + 1 <= C.n
+    locale v = C.o[C.i] + C.o[C.i + 1] * 256
+    C.i += 2
+    retourner v
+  finsi
+  locale a = O1()
+retourner a + O1() * 256
+
+fonction N4()
+  locale a = N2()
+retourner a + N2() * 65536
+
+fonction NN(k)
+  locale v = 0
+  locale f = 1
+  pour j = 1 a k
+    v += O1() * f
+    f = f * 256
+  suivant
+retourner v
+
+fonction NB(k)
+  si k <= 0
+    retourner ""
+  finsi
+  si C.i + k - 1 <= C.n
+    locale s = binaire.extraire(C.b, C.i, k)
+    C.i += k
+    retourner s
+  finsi
+  locale r = {}
+  tantque k > 0
+    si C.i > C.n
+      SUITE()
+    finsi
+    locale d = min(k, C.n - C.i + 1)
+    inserer(r, binaire.extraire(C.b, C.i, d))
+    C.i += d
+    k -= d
+  fintantque
+retourner joindre(r, "")
+
+fonction BV()
+  locale k = O1()
+retourner DE16(NB(k * 2))
+
+fonction UV()
+  locale k = N2()
+retourner DE16(NB(k * 2))
+
+&&
+&& Textes
+&&
+
+fonction U16(s)
+  locale r = {}
+  pour chaque x dans caracteres(chaine(s))
+    locale c_ = code(x)
+    si c_ > 65535
+      c_ -= 65536
+      inserer(r, 55296 + entier(c_ / 1024))
+      inserer(r, 56320 + c_ % 1024)
+    sinon
+      inserer(r, c_)
+    finsi
+  suivant
+  si #r = 0
+    retourner ""
+  finsi
+retourner binaire.depuismots(r)
+
+fonction DE16(b)
+  si b = ""
+    retourner ""
+  finsi
+  locale v = C.u16[b]
+  si v <> nul
+    retourner v
+  finsi
+  locale r = {}
+  locale haut = nul
+  pour chaque w dans binaire.mots(b)
+    si w >= 55296 et w < 56320
+      haut = w
+    sinonsi haut <> nul
+      inserer(r, car(65536 + (haut - 55296) * 1024 + (w - 56320)))
+      haut = nul
+    sinon
+      inserer(r, CAR16[w] ou CARACTERE(w))
+    finsi
+  suivant
+  v = joindre(r, "")
+  si longueur(v) < 60
+    si C.u16n > 20000
+      C.u16 = {}
+      C.u16n = 0
+    finsi
+    C.u16[b] = v
+    C.u16n += 1
+  finsi
+retourner v
+
+fonction CARACTERE(w)
+  globale CAR16
+  si CAR16 = nul
+    CAR16 = {}
+  finsi
+  locale x = car(w)
+  CAR16[w] = x
+retourner x
+
+fonction DE8(b, page)
+  && texte d'une page de codes de 8 bits ; UTF-8 tel quel
+  si b = "" ou page = 65001
+    retourner b
+  finsi
+  locale t = C.pages8
+  si t = nul
+    t = {}
+    C.pages8 = t
+  finsi
+  locale m = t[page]
+  si m = nul
+    m = {}
+    locale h = caracteres(PAGES[page] ou PAGES[1252])
+    pour j = 0 a 127
+      m[j] = car(j)
+      m[j + 128] = h[j + 1]
+    suivant
+    t[page] = m
+  finsi
+  locale r = {}
+  pour chaque x dans binaire.octets(b)
+    inserer(r, m[x])
+  suivant
+retourner joindre(r, "")
+
+fonction PAGE_COLLATION(b)
+  locale o = binaire.octets(b)
+  si entier(o[4] / 4) % 2 = 1
+    retourner 65001
+  finsi
+  si o[5] <> 0
+    locale s = o[5]
+    faire cas
+    cas s >= 30 et s <= 35
+      retourner 437
+    cas (s >= 40 et s <= 49) ou (s >= 55 et s <= 61)
+      retourner 850
+    cas s >= 80 et s <= 98
+      retourner 1250
+    cas s >= 104 et s <= 108
+      retourner 1251
+    cas s >= 112 et s <= 124
+      retourner 1253
+    cas s >= 128 et s <= 130
+      retourner 1254
+    cas s >= 136 et s <= 138
+      retourner 1255
+    cas s >= 144 et s <= 146
+      retourner 1256
+    cas s >= 152 et s <= 160
+      retourner 1257
+    fincas
+    retourner 1252
+  finsi
+  locale l = (o[1] + o[2] * 256) % 1024
+  faire cas
+  cas l = 5 ou l = 14 ou l = 21 ou l = 24 ou l = 26 ou l = 27 ou l = 28 ou l = 36
+    retourner 1250
+  cas l = 2 ou l = 25 ou l = 34 ou l = 35 ou l = 47 ou l = 63 ou l = 68
+    retourner 1251
+  cas l = 8
+    retourner 1253
+  cas l = 31 ou l = 44
+    retourner 1254
+  cas l = 13
+    retourner 1255
+  cas l = 1 ou l = 32 ou l = 41
+    retourner 1256
+  cas l = 37 ou l = 38 ou l = 39
+    retourner 1257
+  cas l = 42
+    retourner 1258
+  cas l = 30
+    retourner 874
+  fincas
+retourner 1252
+
+&&
+&& Types : lecture de la description d'une colonne
+&&   g : genre de lecture ; fixe : octets sans longueur ; nom affiché ; num : aligné à droite
+&&
+
+fonction TY(g, nom, num, fixe)
+retourner {g = g, nom = nom, num = num, fixe = fixe, ech = 0, page = 1252, maxi = faux, r = 0, vus = {}, nvus = 0}
+
+fonction LIRE_TYPE()
+  locale k = O1()
+  locale t = nul
+  locale n = 0
+  faire cas
+  cas k = 0x26
+    n = O1()
+    retourner TY("ent", sisinon(n = 1, "tinyint", sisinon(n = 2, "smallint", sisinon(n = 4, "int", "bigint"))), vrai, 0)
+  cas k = 0xE7 ou k = 0xEF
+    n = N2()
+    NB(5)
+    t = TY("n16", sisinon(k = 0xE7, "nvarchar", "nchar") + "(" + sisinon(n = 65535, "max", chaine(entier(n / 2))) + ")", faux, 0)
+    t.maxi = n = 65535
+    retourner t
+  cas k = 0xA7 ou k = 0xAF
+    n = N2()
+    t = TY("c8", sisinon(k = 0xA7, "varchar", "char") + "(" + sisinon(n = 65535, "max", chaine(n)) + ")", faux, 0)
+    t.page = PAGE_COLLATION(NB(5))
+    t.maxi = n = 65535
+    retourner t
+  cas k = 0xA5 ou k = 0xAD
+    n = N2()
+    t = TY("bin", sisinon(k = 0xA5, "varbinary", "binary") + "(" + sisinon(n = 65535, "max", chaine(n)) + ")", faux, 0)
+    t.maxi = n = 65535
+    retourner t
+  cas k = 0x6A ou k = 0x6C ou k = 0x37 ou k = 0x3F
+    O1()
+    n = O1()
+    t = TY("dec", "", vrai, 0)
+    t.ech = O1()
+    t.nom = sisinon(k = 0x6C ou k = 0x3F, "numeric", "decimal") + "(" + n + "," + t.ech + ")"
+    retourner t
+  cas k = 0x68
+    O1()
+    retourner TY("ent", "bit", faux, 0)
+  cas k = 0x6D
+    n = O1()
+    retourner TY("flo", sisinon(n = 4, "real", "float"), vrai, 0)
+  cas k = 0x6E
+    n = O1()
+    retourner TY("mon", sisinon(n = 4, "smallmoney", "money"), vrai, 0)
+  cas k = 0x6F
+    n = O1()
+    retourner TY("dt", sisinon(n = 4, "smalldatetime", "datetime"), faux, 0)
+  cas k = 0x28
+    retourner TY("date", "date", faux, 0)
+  cas k = 0x29 ou k = 0x2A ou k = 0x2B
+    t = TY(sisinon(k = 0x29, "time", sisinon(k = 0x2A, "dt2", "dto")), "", faux, 0)
+    t.ech = O1()
+    t.nom = sisinon(k = 0x29, "time", sisinon(k = 0x2A, "datetime2", "datetimeoffset")) + "(" + t.ech + ")"
+    retourner t
+  cas k = 0x24
+    O1()
+    retourner TY("guid", "uniqueidentifier", faux, 0)
+  cas k = 0x62
+    N4()
+    retourner TY("var", "sql_variant", faux, 0)
+  cas k = 0xF1
+    si O1() = 1
+      BV()
+      BV()
+      UV()
+    finsi
+    t = TY("n16", "xml", faux, 0)
+    t.maxi = vrai
+    retourner t
+  cas k = 0xF4
+    t = TY("c8", "json", faux, 0)
+    t.page = 65001
+    t.maxi = vrai
+    retourner t
+  cas k = 0xF5
+    n = N2()
+    k = O1()
+    retourner TY("vec", "vector(" + entier((n - 8) / sisinon(k = 1, 2, 4)) + ")", faux, 0)
+  cas k = 0xF0
+    N2()
+    BV()
+    BV()
+    t = TY("bin", BV(), faux, 0)
+    UV()
+    t.maxi = vrai
+    retourner t
+  cas k = 0x23 ou k = 0x63 ou k = 0x22
+    N4()
+    t = TY(sisinon(k = 0x23, "c8", sisinon(k = 0x63, "n16", "bin")), sisinon(k = 0x23, "text", sisinon(k = 0x63, "ntext", "image")), faux, 0)
+    si k = 0x23
+      t.page = PAGE_COLLATION(NB(5))
+    sinonsi k = 0x63
+      NB(5)
+    finsi
+    t.lob = vrai
+    retourner t
+  cas k = 0x1F
+    retourner TY("nul", "null", faux, 0)
+  cas k = 0x30 ou k = 0x32
+    retourner TY("ent", sisinon(k = 0x30, "tinyint", "bit"), k = 0x30, 1)
+  cas k = 0x34
+    retourner TY("ent", "smallint", vrai, 2)
+  cas k = 0x38
+    retourner TY("ent", "int", vrai, 4)
+  cas k = 0x7F
+    retourner TY("ent", "bigint", vrai, 8)
+  cas k = 0x3B
+    retourner TY("flo", "real", vrai, 4)
+  cas k = 0x3E
+    retourner TY("flo", "float", vrai, 8)
+  cas k = 0x3C
+    retourner TY("mon", "money", vrai, 8)
+  cas k = 0x7A
+    retourner TY("mon", "smallmoney", vrai, 4)
+  cas k = 0x3D
+    retourner TY("dt", "datetime", faux, 8)
+  cas k = 0x3A
+    retourner TY("dt", "smalldatetime", faux, 4)
+  fincas
+  erreur "type TDS 0x" + binaire.hex(binaire.coder("B", k)) + " non pris en charge"
+retourner nul
+
+&&
+&& Valeurs : toujours un texte ; car(0) pour NULL
+&&
+
+procedure RANGEE(cols, l)
+  && une ligne : les cas courants sont lus sur place tant que la cellule tient dans le paquet ; CELLULE() fait le reste
+  locale o = C.o
+  locale b = C.b
+  locale i : entier = C.i
+  locale n : entier = C.n
+  locale k : entier = 0
+  pour chaque t dans cols
+    locale r = t.r
+    locale v = nul
+    si i < n et r > 0
+      si r = 1
+        k = o[i]
+        si k = 0
+          v = NUL0
+          i += 1
+        sinonsi i + k <= n
+          si k = 4
+            k = o[i + 1] + o[i + 2] * 256 + o[i + 3] * 65536 + o[i + 4] * 16777216
+            si k >= 2147483648
+              k -= 4294967296
+            finsi
+            v = chaine(k)
+            i += 5
+          sinonsi k = 1
+            v = chaine(o[i + 1])
+            i += 2
+          finsi
+        finsi
+      sinonsi r = 2
+        k = o[i] + o[i + 1] * 256
+        si k = 65535
+          v = NUL0
+          i += 2
+        sinonsi i + 1 + k <= n
+          locale x = binaire.extraire(b, i + 2, k)
+          v = t.vus[x]
+          si v = nul
+            v = BRUT(t, x)
+            si k < 80
+              t.nvus += 1
+              si t.nvus > 5000
+                t.vus = {}
+                t.nvus = 0
+              finsi
+              t.vus[x] = v
+            finsi
+          finsi
+          i += k + 2
+        finsi
+      sinonsi i + 3 <= n
+        k = o[i] + o[i + 1] * 256 + o[i + 2] * 65536 + o[i + 3] * 16777216
+        si k >= 2147483648
+          k -= 4294967296
+        finsi
+        v = chaine(k)
+        i += 4
+      finsi
+    finsi
+    si v = nul
+      C.i = i
+      v = CELLULE(t)
+      o = C.o
+      b = C.b
+      i = C.i
+      n = C.n
+    finsi
+    inserer(l, v)
+  suivant
+  C.i = i
+retourner
+
+fonction CELLULE(t)
+  locale k = 0
+  si t.fixe > 0
+    retourner LIRE_VALEUR(t, t.fixe)
+  finsi
+  si t.maxi
+    && valeur longue, par morceaux
+    locale e = NB(8)
+    si e = TOUT1
+      retourner NUL0
+    finsi
+    locale r = {}
+    tantque vrai
+      k = N4()
+      si k = 0
+        sortir
+      finsi
+      inserer(r, NB(k))
+    fintantque
+    retourner BRUT(t, joindre(r, ""))
+  finsi
+  si t.lob = vrai
+    k = O1()
+    si k = 0
+      retourner NUL0
+    finsi
+    NB(k + 8)
+    retourner BRUT(t, NB(N4()))
+  finsi
+  faire cas
+  cas t.g = "n16" ou t.g = "c8" ou t.g = "bin" ou t.g = "vec"
+    k = N2()
+    si k = 65535
+      retourner NUL0
+    finsi
+    retourner BRUT(t, NB(k))
+  cas t.g = "nul"
+    retourner NUL0
+  cas t.g = "var"
+    k = N4()
+    si k = 0
+      retourner NUL0
+    finsi
+    retourner VARIANTE(k)
+  fincas
+  k = O1()
+  si k = 0
+    retourner NUL0
+  finsi
+retourner LIRE_VALEUR(t, k)
+
+fonction BRUT(t, b)
+  si t.g = "n16"
+    retourner DE16(b)
+  finsi
+  si t.g = "c8"
+    retourner DE8(b, t.page)
+  finsi
+  si t.g = "vec"
+    locale o = binaire.octets(b)
+    locale n = o[3] + o[4] * 256
+    locale r = {}
+    pour j = 1 a n
+      si o[5] = 1
+        inserer(r, DEMI(o[7 + 2 * j] + o[8 + 2 * j] * 256))
+      sinon
+        inserer(r, FLOTTANT(binaire.decoder("<f", b, 5 + 4 * j)[1], 8))
+      finsi
+    suivant
+    retourner "[" + joindre(r, ",") + "]"
+  finsi
+retourner "0x" + majuscule(binaire.hex(b))
+
+fonction DEMI(x)
+  && flottant de 16 bits
+  locale s = sisinon(x >= 32768, -1, 1)
+  x = x % 32768
+  locale e = entier(x / 1024)
+  locale m = x % 1024
+  si e = 0
+    retourner FLOTTANT(s * m * 2 ^ -24, 5)
+  finsi
+retourner FLOTTANT(s * (1 + m / 1024) * 2 ^ (e - 15), 5)
+
+fonction LIRE_VALEUR(t, k)
+  locale g = t.g
+  faire cas
+  cas g = "ent"
+    si k = 1
+      retourner chaine(O1())
+    finsi
+    si k = 4
+      locale v = N4()
+      retourner chaine(sisinon(v >= 2147483648, v - 4294967296, v))
+    finsi
+    si k = 2
+      locale w = N2()
+      retourner chaine(sisinon(w >= 32768, w - 65536, w))
+    finsi
+    retourner chaine(binaire.decoder("<l", NB(8))[1])
+  cas g = "dec"
+    retourner DECIMAL(NB(k), t.ech)
+  cas g = "flo"
+    si k = 4
+      retourner FLOTTANT(binaire.decoder("<f", NB(4))[1], 7)
+    finsi
+    retourner FLOTTANT(binaire.decoder("<d", NB(8))[1], 15)
+  cas g = "mon"
+    locale m = 0
+    si k = 4
+      m = binaire.decoder("<i", NB(4))[1]
+    sinon
+      locale h = binaire.decoder("<i", NB(4))[1]
+      m = h * 4294967296 + N4()
+    finsi
+    retourner VIRGULE(chaine(abs(m)), 4, m < 0)
+  cas g = "dt"
+    si k = 4
+      locale j1 = N2()
+      locale mn = N2()
+      retourner JOUR(j1 + 693595) + " " + DEUX(entier(mn / 60)) + ":" + DEUX(mn % 60) + ":00"
+    finsi
+    locale j = binaire.decoder("<i", NB(4))[1]
+    locale u = N4()
+    locale ms = entier((u % 300) * 10 / 3 + 0.5)
+    retourner JOUR(j + 693595) + " " + HMS(entier(u / 300)) + "." + TROIS(ms)
+  cas g = "date"
+    retourner JOUR(NN(3))
+  cas g = "time"
+    retourner EN_HEURE(NN(k), t.ech)
+  cas g = "dt2"
+    locale h2 = EN_HEURE(NN(k - 3), t.ech)
+    retourner JOUR(NN(3)) + " " + h2
+  cas g = "dto"
+    locale x = NN(k - 5)
+    locale d = NN(3)
+    locale z = binaire.decoder("<h", NB(2))[1]
+    locale f = entier(10 ^ t.ech)
+    x += z * 60 * f
+    si x < 0
+      x += 86400 * f
+      d -= 1
+    sinonsi x >= 86400 * f
+      x -= 86400 * f
+      d += 1
+    finsi
+    retourner JOUR(d) + " " + EN_HEURE(x, t.ech) + " " + sisinon(z < 0, "-", "+") + DEUX(entier(abs(z) / 60)) + ":" + DEUX(abs(z) % 60)
+  cas g = "guid"
+    locale q = majuscule(binaire.hex(NB(16)))
+    locale ordre = {7, 5, 3, 1, 0, 11, 9, 0, 15, 13, 0, 17, 19, 0, 21, 23, 25, 27, 29, 31}
+    locale r = {}
+    pour chaque p dans ordre
+      inserer(r, sisinon(p = 0, "-", souschaine(q, p, 2)))
+    suivant
+    retourner joindre(r, "")
+  fincas
+retourner "0x" + majuscule(binaire.hex(NB(k)))
+
+fonction VARIANTE(k)
+  locale bt = O1()
+  locale np = O1()
+  locale pr = binaire.octets(NB(np))
+  locale n = k - 2 - np
+  locale t = nul
+  faire cas
+  cas bt = 0xE7 ou bt = 0xEF
+    retourner DE16(NB(n))
+  cas bt = 0xA7 ou bt = 0xAF
+    retourner DE8(NB(n), PAGE_COLLATION(binaire.depuisoctets({pr[1], pr[2], pr[3], pr[4], pr[5]})))
+  cas bt = 0x6A ou bt = 0x6C
+    retourner DECIMAL(NB(n), pr[2])
+  cas bt = 0x30 ou bt = 0x32 ou bt = 0x68 ou bt = 0x34 ou bt = 0x38 ou bt = 0x7F
+    t = TY("ent", "", vrai, n)
+  cas bt = 0x3B ou bt = 0x3E
+    t = TY("flo", "", vrai, n)
+  cas bt = 0x3C ou bt = 0x7A
+    t = TY("mon", "", vrai, n)
+  cas bt = 0x3D ou bt = 0x3A
+    t = TY("dt", "", vrai, n)
+  cas bt = 0x28
+    t = TY("date", "", vrai, n)
+  cas bt = 0x29 ou bt = 0x2A ou bt = 0x2B
+    t = TY(sisinon(bt = 0x29, "time", sisinon(bt = 0x2A, "dt2", "dto")), "", faux, n)
+    t.ech = pr[1]
+  cas bt = 0x24
+    t = TY("guid", "", vrai, n)
+  autrement
+    retourner "0x" + majuscule(binaire.hex(NB(n)))
+  fincas
+retourner LIRE_VALEUR(t, n)
+
+fonction VIRGULE(c_, e, neg)
+  && place la virgule décimale dans une suite de chiffres
+  si e > 0
+    si #c_ <= e
+      c_ = repliquer("0", e + 1 - #c_) + c_
+    finsi
+    c_ = gauche(c_, #c_ - e) + "." + droite(c_, e)
+  finsi
+retourner sisinon(neg, "-", "") + c_
+
+fonction DECIMAL(b, e)
+  locale o = binaire.octets(b)
+  locale n = #o
+  tantque n > 1 et o[n] = 0
+    n -= 1
+  fintantque
+  locale c_ = "0"
+  si n <= 8
+    locale v = 0
+    pour j = n a 2 pas -1
+      v = v * 256 + o[j]
+    suivant
+    c_ = chaine(v)
+  sinon
+    && grand nombre : paquets de 9 chiffres
+    locale g = {0}
+    pour j = n a 2 pas -1
+      locale r = o[j]
+      pour q = 1 a #g
+        locale x = g[q] * 256 + r
+        g[q] = x % 1000000000
+        r = entier((x - g[q]) / 1000000000)
+      suivant
+      si r > 0
+        inserer(g, r)
+      finsi
+    suivant
+    c_ = chaine(g[#g])
+    pour q = #g - 1 a 1 pas -1
+      c_ += droite("00000000" + chaine(g[q]), 9)
+    suivant
+  finsi
+retourner VIRGULE(c_, e, o[1] = 0 et c_ <> "0")
+
+fonction FLOTTANT(x, chiffres)
+  && comme SQL Server dans un outil : au plus n chiffres significatifs, exposant pour les extrêmes
+  si x = 0
+    retourner "0"
+  finsi
+  si x <> x ou abs(x) > 1.79e308
+    retourner chaine(x)
+  finsi
+  locale a = abs(x)
+  locale e = plancher(log(a, 10) + 1e-12)
+  si e >= chiffres ou e < -5
+    locale m = a / 10 ^ e
+    si m >= 10
+      m = m / 10
+      e += 1
+    sinonsi m < 1
+      m = m * 10
+      e -= 1
+    finsi
+    retourner sisinon(x < 0, "-", "") + ZEROS(chaine(m, 0, chiffres - 1)) + "E" + sisinon(e < 0, "-", "+") + DEUX(abs(e))
+  finsi
+  locale d = chiffres - 1 - e
+  locale t = ZEROS(rogner(chaine(a, 1, min(d, 17))))
+retourner sisinon(x < 0, "-", "") + t
+
+fonction ZEROS(t)
+  t = rogner(t)
+  si contient(t, ".")
+    tantque finitpar(t, "0")
+      t = gauche(t, #t - 1)
+    fintantque
+    si finitpar(t, ".")
+      t = gauche(t, #t - 1)
+    finsi
+  finsi
+retourner t
+
+&& dates : n jours après le 1er janvier de l'an 1
+fonction JOUR(n)
+  locale v = C.jours
+  si v = nul
+    v = {}
+    C.jours = v
+  finsi
+  si v[n] <> nul
+    retourner v[n]
+  finsi
+  locale r = n
+  locale q400 = entier(r / 146097)
+  r = r % 146097
+  locale q100 = min(3, entier(r / 36524))
+  r -= q100 * 36524
+  locale q4 = entier(r / 1461)
+  r = r % 1461
+  locale q1 = min(3, entier(r / 365))
+  r -= q1 * 365
+  locale a = q400 * 400 + q100 * 100 + q4 * 4 + q1 + 1
+  locale bis = (a % 4 = 0 et a % 100 <> 0) ou a % 400 = 0
+  locale m = 1
+  tantque vrai
+    locale l = MOIS[m] + sisinon(bis et m = 2, 1, 0)
+    si r < l
+      sortir
+    finsi
+    r -= l
+    m += 1
+  fintantque
+  locale t = droite("000" + a, 4) + "-" + DEUX(m) + "-" + DEUX(r + 1)
+  v[n] = t
+retourner t
+
+fonction DEUX(x)
+retourner sisinon(x < 10, "0", "") + chaine(entier(x))
+
+fonction TROIS(x)
+retourner droite("00" + chaine(entier(x)), 3)
+
+fonction HMS(s)
+retourner DEUX(entier(s / 3600)) + ":" + DEUX(entier(s / 60) % 60) + ":" + DEUX(s % 60)
+
+fonction EN_HEURE(x, e)
+  locale f = entier(10 ^ e)
+  locale t = HMS(entier((x - x % f) / f))
+  si e > 0
+    t += "." + droite("000000" + chaine(x % f), e)
+  finsi
+retourner t
+
+&&
+&& Requêtes
+&&
+
+procedure DEMANDER(sql)
+  ENVOYER(1, binaire.dehex("16000000" + "12000000" + "0200" + "0000000000000000" + "01000000") + U16(sql))
+retourner
+
+fonction INTERNE(sql)
+  && petite requête de service : ses lignes, sans rien émettre
+  C.muet = vrai
+  C.garde = {}
+  C.sock:delai(20)
+  DEMANDER(sql)
+  LIRE_REPONSE(0)
+  C.muet = faux
+  locale r = C.garde
+  C.garde = nul
+retourner r
+
+procedure EXECUTER(m)
+  locale t0 = systeme.horloge()
+  C.annule = faux
+  C.enrequete = vrai
+  C.sock:delai(0.2)
+  DEMANDER(m.sql)
+  LIRE_REPONSE(sisinon(m.max = nul, 0, m.max))
+  C.enrequete = faux
+  si C.annule
+    && l'annulation a pu croiser la fin de la réponse : son accusé est attendu
+    C.annule = faux
+  finsi
+  fil.envoyer({k = "fin", ms = (systeme.horloge() - t0) * 1000})
+retourner
+
+procedure DIRE(x)
+  si non C.muet
+    fil.envoyer(x)
+  finsi
+retourner
+
+procedure LIRE_REPONSE(maxi)
+  locale cols = {}
+  locale lot = {}
+  locale nc = 0
+  locale recues = 0
+  locale accuse = faux
+  locale t = 0
+  tantque vrai
+    si C.i > C.n
+      si non PROCHAIN()
+        si C.annule et non accuse et C.enrequete = vrai
+          C.dernier = faux
+          boucler
+        finsi
+        sortir
+      finsi
+      boucler
+    finsi
+    t = O1()
+    si t = 0xD1 ou t = 0xD2
+      locale l = {}
+      si t = 0xD1
+        RANGEE(cols, l)
+      sinon
+        locale bm = binaire.octets(NB(entier((nc + 7) / 8)))
+        pour j = 1 a nc
+          si binaire.bit(bm[entier((j - 1) / 8) + 1], (j - 1) % 8)
+            inserer(l, NUL0)
+          sinon
+            inserer(l, CELLULE(cols[j]))
+          finsi
+        suivant
+      finsi
+      recues += 1
+      si C.garde <> nul
+        inserer(C.garde, l)
+      sinonsi maxi = 0 ou recues <= maxi
+        inserer(lot, l)
+        si #lot >= 200
+          DIRE({k = "lignes", l = lot})
+          lot = {}
+        finsi
+      finsi
+      boucler
+    finsi
+    si #lot > 0
+      DIRE({k = "lignes", l = lot})
+      lot = {}
+    finsi
+    faire cas
+    cas t = 0x81
+      nc = N2()
+      cols = {}
+      recues = 0
+      si nc <> 65535
+        locale ec = {}
+        pour j = 1 a nc
+          N4()
+          N2()
+          locale ty_ = LIRE_TYPE()
+          si ty_.lob = vrai
+            pour q = 1 a O1()
+              UV()
+            suivant
+          finsi
+          && raccourci de lecture (voir RANGEE) : 1 entier, 2 texte ou octets courts, 3 int sans NULL
+          si ty_.g = "ent"
+            ty_.r = sisinon(ty_.fixe = 0, 1, sisinon(ty_.fixe = 4, 3, 0))
+          sinonsi (ty_.g = "n16" ou ty_.g = "c8" ou ty_.g = "bin") et non ty_.maxi et ty_.lob <> vrai
+            ty_.r = 2
+          finsi
+          inserer(cols, ty_)
+          inserer(ec, {nom = BV(), type = ty_.nom, num = ty_.num})
+        suivant
+        DIRE({k = "colonnes", c = ec})
+      sinon
+        nc = 0
+      finsi
+    cas t = 0xFD ou t = 0xFE ou t = 0xFF
+      locale st = N2()
+      N2()
+      locale n = binaire.decoder("<l", NB(8))[1]
+      si entier(st / 32) % 2 = 1
+        accuse = vrai
+        DIRE({k = "info", num = -2, niv = 0, ligne = 0, proc = "", msg = "Requête annulée."})
+      finsi
+      si entier(st / 16) % 2 = 1
+        DIRE({k = "fait", n = n, recues = recues})
+      finsi
+    cas t = 0xAA ou t = 0xAB
+      locale lg = N2()
+      locale x = {k = sisinon(t = 0xAA, "erreur", "info")}
+      x.num = N4()
+      x.etat = O1()
+      x.niv = O1()
+      x.msg = UV()
+      BV()
+      x.proc = BV()
+      x.ligne = N4()
+      si t = 0xAA et C.refus = nul
+        C.refus = x.msg
+      finsi
+      DIRE(x)
+    cas t = 0xE3
+      locale le = N2()
+      locale be = NB(le)
+      locale oe = binaire.octets(be)
+      si oe[1] = 1
+        DIRE({k = "base", base = DE16(binaire.extraire(be, 3, oe[2] * 2))})
+      sinonsi oe[1] = 4
+        C.paquet = entier(BORNER(valeur(DE16(binaire.extraire(be, 3, oe[2] * 2))), 512, 32767))
+      finsi
+    cas t = 0xAD ou t = 0xA9 ou t = 0xA4 ou t = 0xA5 ou t = 0xED
+      NB(N2())
+    cas t = 0x79
+      N4()
+    cas t = 0xAE
+      tantque vrai
+        si O1() = 255
+          sortir
+        finsi
+        NB(N4())
+      fintantque
+    cas t = 0xAC
+      N2()
+      BV()
+      O1()
+      N4()
+      N2()
+      CELLULE(LIRE_TYPE())
+    autrement
+      erreur "élément TDS inconnu (" + t + ")"
+    fincas
+  fintantque
+  si #lot > 0
+    DIRE({k = "lignes", l = lot})
+  finsi
+retourner
+
+fonction BORNER(x, a, b)
+retourner max(a, min(b, x))
+
+fonction PAGES_DE_CODES()
+  globale NUL0
+  globale TOUT1
+  globale CAR16
+  NUL0 = car(0)
+  TOUT1 = binaire.dehex("ffffffffffffffff")
+  CAR16 = {}
+  locale P = {}
+  P[1250] = "€?‚?„…†‡?‰Š‹ŚŤŽŹ?‘’“”•–—?™š›śťžź ˇ˘Ł¤Ą¦§¨©Ş«¬­®Ż°±˛ł´µ¶·¸ąş»Ľ˝ľżŔÁÂĂÄĹĆÇČÉĘËĚÍÎĎĐŃŇÓÔŐÖ×ŘŮÚŰÜÝŢßŕáâăäĺćçčéęëěíîďđńňóôőö÷řůúűüýţ˙"
+  P[1251] = "ЂЃ‚ѓ„…†‡€‰Љ‹ЊЌЋЏђ‘’“”•–—?™љ›њќћџ ЎўЈ¤Ґ¦§Ё©Є«¬­®Ї°±Ііґµ¶·ё№є»јЅѕїАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюя"
+  P[1252] = "€?‚ƒ„…†‡ˆ‰Š‹Œ?Ž??‘’“”•–—˜™š›œ?žŸ ¡¢£¤¥¦§¨©ª«¬­®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ"
+  P[1253] = "€?‚ƒ„…†‡?‰?‹?????‘’“”•–—?™?›???? ΅Ά£¤¥¦§¨©?«¬­®―°±²³΄µ¶·ΈΉΊ»Ό½ΎΏΐΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡ?ΣΤΥΦΧΨΩΪΫάέήίΰαβγδεζηθικλμνξοπρςστυφχψωϊϋόύώ?"
+  P[1254] = "€?‚ƒ„…†‡ˆ‰Š‹Œ????‘’“”•–—˜™š›œ??Ÿ ¡¢£¤¥¦§¨©ª«¬­®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏĞÑÒÓÔÕÖ×ØÙÚÛÜİŞßàáâãäåæçèéêëìíîïğñòóôõö÷øùúûüışÿ"
+  P[1255] = "€?‚ƒ„…†‡ˆ‰?‹?????‘’“”•–—˜™?›???? ¡¢£₪¥¦§¨©×«¬­®¯°±²³´µ¶·¸¹÷»¼½¾¿ְֱֲֳִֵֶַָֹ?ֻּֽ־ֿ׀ׁׂ׃װױײ׳״???????אבגדהוזחטיךכלםמןנסעףפץצקרשת??‎‏?"
+  P[1256] = "€پ‚ƒ„…†‡ˆ‰ٹ‹Œچژڈگ‘’“”•–—ک™ڑ›œ‌‍ں ،¢£¤¥¦§¨©ھ«¬­®¯°±²³´µ¶·¸¹؛»¼½¾؟ہءآأؤإئابةتثجحخدذرزسشصض×طظعغـفقكàلâمنهوçèéêëىيîïًٌٍَôُِ÷ّùْûü‎‏ے"
+  P[1257] = "€?‚?„…†‡?‰?‹?¨ˇ¸?‘’“”•–—?™?›?¯˛? ?¢£¤?¦§Ø©Ŗ«¬­®Æ°±²³´µ¶·ø¹ŗ»¼½¾æĄĮĀĆÄÅĘĒČÉŹĖĢĶĪĻŠŃŅÓŌÕÖ×ŲŁŚŪÜŻŽßąįāćäåęēčéźėģķīļšńņóōõö÷ųłśūüżž˙"
+  P[1258] = "€?‚ƒ„…†‡ˆ‰?‹Œ????‘’“”•–—˜™?›œ??Ÿ ¡¢£¤¥¦§¨©ª«¬­®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂĂÄÅÆÇÈÉÊË̀ÍÎÏĐÑ̉ÓÔƠÖ×ØÙÚÛÜỮßàáâăäåæçèéêë́íîïđṇ̃óôơö÷øùúûüư₫ÿ"
+  P[874] = "€????…???????????‘’“”•–—???????? กขฃคฅฆงจฉชซฌญฎฏฐฑฒณดตถทธนบปผฝพฟภมยรฤลฦวศษสหฬอฮฯะัาำิีึืฺุู????฿เแโใไๅๆ็่้๊๋์ํ๎๏๐๑๒๓๔๕๖๗๘๙๚๛????"
+  P[437] = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ "
+  P[850] = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜø£Ø×ƒáíóúñÑªº¿®¬½¼¡«»░▒▓│┤ÁÂÀ©╣║╗╝¢¥┐└┴┬├─┼ãÃ╚╔╩╦╠═╬¤ðÐÊËÈıÍÎÏ┘┌█▄¦Ì▀ÓßÔÒõÕµþÞÚÛÙýÝ¯´­±‗¾¶§÷¸°¨·¹³²■ "
+retourner P
